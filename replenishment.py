@@ -6,7 +6,7 @@ import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from database import (get_active_cars, get_arrived_cars, get_car_rating_dates,
-                      get_car_invoice_doc_numbers, is_car_delayed)
+                      get_car_invoice_doc_numbers, get_car_goods_file, is_car_delayed)
 
 
 def latest_rating_dates(invoices):
@@ -58,6 +58,14 @@ def render_arrived_car(car, rating_dates):
             st.code('\n'.join(docs), language='')
         else:
             st.caption('Номера документов не указаны.')
+        goods = get_car_goods_file(car_id)
+        if goods is not None:
+            filename = goods['filename'] or f'Товар_прибыл_авто_{car_id}.xlsx'
+            mime = ('application/vnd.ms-excel' if filename.lower().endswith('.xls')
+                    else 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+            st.download_button('⬇️ Скачать «Товар прибыл на склад Алматы»',
+                               data=goods['content'], file_name=filename, mime=mime,
+                               key=f'auto_arrived_goods_{car_id}')
 
 
 def show_replenishment_page():
@@ -68,7 +76,7 @@ def show_replenishment_page():
     if active_cars.empty:
         st.info("📭 Нет активных авто в пути.")
 
-    search_query = st.text_input("🔍 Поиск авто по номеру документа (ПкЦБ):", "").strip()
+    search_query = st.text_input("🔍 Поиск по ПкЦБ среди всех авто:", "").strip()
 
     cars_found = 0
 
@@ -136,14 +144,23 @@ def show_replenishment_page():
                 else:
                     st.caption("📑 *№ РКЗ: Нет данных*")
 
-    if search_query and cars_found == 0:
-        st.warning(f"Машины с документом '{search_query}' не найдены.")
-
     st.subheader("✅ Прибывшие авто")
     arrived_cars = get_arrived_cars()
     if arrived_cars.empty:
         st.info("📭 Прибывших авто нет.")
+        if search_query and cars_found == 0:
+            st.warning(f"Машины с документом '{search_query}' не найдены.")
         return
+
+    if search_query:
+        query = search_query.casefold()
+        arrived_cars = arrived_cars[arrived_cars['doc_number'].fillna('').astype(str).str.casefold().str.contains(query, regex=False)]
+        if arrived_cars.empty and cars_found == 0:
+            st.warning(f"Машины с документом '{search_query}' не найдены.")
+        elif arrived_cars.empty:
+            st.caption('Среди прибывших авто совпадений нет.')
+        if arrived_cars.empty:
+            return
 
     rating_dates = latest_rating_dates(get_car_rating_dates())
     recent_cars, archived_cars = split_arrived_cars(arrived_cars)
@@ -154,6 +171,6 @@ def show_replenishment_page():
         render_arrived_car(car, rating_dates)
 
     if not archived_cars.empty:
-        with st.expander(f'🗄️ Архив прибывших авто — {len(archived_cars)} шт.', expanded=False):
+        with st.expander(f'🗄️ Архив прибывших авто — {len(archived_cars)} шт.', expanded=bool(search_query)):
             for _, car in archived_cars.iterrows():
                 render_arrived_car(car, rating_dates)

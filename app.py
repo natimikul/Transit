@@ -2582,7 +2582,7 @@ if current_mode == "Админ-панель" and is_admin:
                     # ---- Файл «Товар прибыл на склад Алматы» ----
                     st.markdown("**📊 Товар прибыл на склад Алматы (XLS):**")
                     st.caption("Файл отправится на e-mail при отметке прибытия и будет доступен "
-                               "для скачивания в мини-таблице «Авто в пути» и на странице «Прибытие».")
+                               "для скачивания в мини-таблице и на странице «Авто».")
 
                     _goods = get_car_goods_file(car_id)
                     if _goods is not None:
@@ -2647,7 +2647,7 @@ if current_mode == "Админ-панель" and is_admin:
                                              "отправлен на e-mail.")
                                 else:
                                     _msg += (" ⚠️ Письмо с файлом товара не отправлено — "
-                                             "файл можно скачать на странице «Прибытие».")
+                                             "файл можно скачать на странице «Авто».")
                             st.session_state["_arrive_msg"] = _msg
                             sync_db_to_github()
                             st.rerun()
@@ -3685,81 +3685,6 @@ elif current_mode == "Отгружено":
     st.session_state.report_name = "Отгружено"
 
 elif current_mode == "Прибытие":
-    # ---- Прибывшие авто: ПкЦБ, поиск, выгрузка файла товара ----
-    st.subheader("🚛 Прибывшие авто и их ПкЦБ")
-    st.caption("Показаны авто, прибывшие за последние 14 дней; старше — в архиве ниже. "
-               "Поиск — по ПкЦБ или номеру авто. ⬇️ — файл «Товар прибыл на склад Алматы».")
-
-    def _sort_arrived_desc(df_block):
-        """Новые прибытия сверху (по fact_arrival_date)."""
-        if df_block is None or df_block.empty:
-            return df_block
-        _d = df_block.copy()
-        _d["_sort_d"] = _d["fact_arrival_date"].map(_parse_dmY_date)
-        _d = _d.sort_values("_sort_d", ascending=False, na_position="last")
-        return _d.drop(columns=["_sort_d"])
-
-    def _arrived_search_filter(df_block, query):
-        """Поиск по ПкЦБ (doc_number) или номеру авто."""
-        if df_block is None or df_block.empty or not query.strip():
-            return df_block
-        _q = query.strip().lower()
-        return df_block[df_block.apply(
-            lambda _c: (_q in str(_c.get("doc_number", "") or "").lower()
-                        or _q in str(int(_c["id"]))), axis=1)]
-
-    def _render_arrived_car(_c, _key_prefix="arr"):
-        """Карточка прибывшего авто: ПкЦБ + выгрузка файла товара."""
-        _acid = int(_c["id"])
-        _adocs = [d.strip() for d in str(_c.get("doc_number", "") or "").split("\n") if d.strip()]
-        _agoods = get_car_goods_file(_acid)
-        _atag = f" | 📊 Товары: {_agoods['rows_count']} поз." if _agoods else ""
-        _ahead = f"🚛 Авто #{_acid} | Прибыл: {_c.get('fact_arrival_date', '-')}{_atag}"
-        with st.expander(_ahead):
-            if _adocs:
-                st.caption(f"📋 ПкЦБ ({len(_adocs)}):")
-                st.code("\n".join(_adocs), language="")
-            else:
-                st.caption("📄 ПкЦБ: нет данных")
-            if _agoods is not None:
-                st.download_button(
-                    "⬇️ Скачать «Товар прибыл на склад Алматы»",
-                    data=_agoods["content"],
-                    file_name=_agoods["filename"] or f"Товар_прибыл_авто_{_acid}.xlsx",
-                    mime=goods_mime_for(_agoods["filename"]),
-                    key=f"{_key_prefix}_goods_dl_{_acid}",
-                )
-            else:
-                st.caption("📊 Файл «Товар прибыл на склад Алматы» не загружен.")
-
-    _arrived_cars = get_arrived_cars()
-    if _arrived_cars.empty:
-        st.info("📭 Прибывших авто нет.")
-    else:
-        _arr_search = st.text_input("🔍 Поиск по ПкЦБ или № авто:", key="arrived_pkcb_search")
-        _arr_fresh, _arr_old = split_arrived_by_freshness(_arrived_cars, days=14)
-
-        _arr_show = _arrived_search_filter(_sort_arrived_desc(_arr_fresh), _arr_search)
-        if not _arr_show.empty:
-            for _, _ac in _arr_show.iterrows():
-                _render_arrived_car(_ac, "arr_fresh")
-        elif _arr_search.strip():
-            st.caption("Ничего не найдено за последние 14 дней.")
-        else:
-            st.caption("📭 За последние 14 дней прибывших авто нет.")
-
-        if not _arr_old.empty:
-            with st.expander(f"🗄️ Архив прибывших авто (старше 14 дней) — {len(_arr_old)} шт.",
-                             expanded=False):
-                _arr_old_show = _arrived_search_filter(_sort_arrived_desc(_arr_old), _arr_search)
-                if _arr_old_show.empty:
-                    st.caption("В архиве ничего не найдено.")
-                else:
-                    for _, _ac in _arr_old_show.iterrows():
-                        _render_arrived_car(_ac, "arr_old")
-
-    st.write("---")
-
     st.session_state.current_report = build_report(
         cols_all, status_list=["Прибыл на склад Алматы", "Готов к отгрузке клиенту"],
         invoice_text=invoice_input, client_text=client_input,
