@@ -158,6 +158,21 @@ def init_db():
     )
     ''')
 
+    # XLS «Товар прибыл на склад Алматы»: по одному файлу на авто.
+    # Загружается в админ-вкладке «В пути», отправляется по e-mail
+    # при отметке прибытия и остаётся доступным для скачивания.
+    cursor.execute('''
+    CREATE TABLE IF NOT EXISTS car_goods_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        car_id INTEGER UNIQUE,
+        filename TEXT,
+        content BLOB,
+        rows_count INTEGER DEFAULT 0,
+        added_at TEXT,
+        emailed_at TEXT
+    )
+    ''')
+
     # Таблица счетов
     cursor.execute('''
     CREATE TABLE IF NOT EXISTS invoices (
@@ -509,6 +524,16 @@ def get_arrived_cars():
     return df
 
 
+def get_car_rating_dates():
+    """Даты расценки привязанных счетов, включая архивные."""
+    with sqlite3.connect(DB_NAME) as conn:
+        return pd.read_sql_query(
+            "SELECT auto_id, rated_date FROM invoices WHERE auto_id IS NOT NULL "
+            "UNION ALL SELECT auto_id, rated_date FROM invoices_archive WHERE auto_id IS NOT NULL",
+            conn,
+        )
+
+
 def mark_car_arrived(car_id, fact_arrival_date):
     """Отмечает авто как прибывшее и переносит связанные счета в 'Прибыл на склад Алматы'."""
     conn = sqlite3.connect(DB_NAME)
@@ -622,6 +647,74 @@ def save_car_extra_items(car_id, items):
     conn.commit()
     conn.close()
     return cleaned
+
+
+# ========== ФАЙЛ «ТОВАР ПРИБЫЛ НА СКЛАД АЛМАТЫ» ==========
+
+def save_car_goods_file(car_id, filename, content, rows_count):
+    """Сохраняет (заменяет) XLS товара для авто. emailed_at сбрасывается."""
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    now = datetime.datetime.now().strftime('%d.%m.%Y %H:%M')
+    cursor.execute("DELETE FROM car_goods_files WHERE car_id = ?", (car_id,))
+    cursor.execute(
+        "INSERT INTO car_goods_files "
+        "(car_id, filename, content, rows_count, added_at) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (car_id, str(filename or ""), sqlite3.Binary(content or b""),
+         int(rows_count or 0), now),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_car_goods_file(car_id):
+    """Файл товара авто: {'car_id','filename','content','rows_count',
+    'added_at','emailed_at'} или None, если файл не загружен."""
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT car_id, filename, content, rows_count, added_at, emailed_at "
+        "FROM car_goods_files WHERE car_id = ?", (car_id,))
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        return None
+    return {
+        "car_id": row[0], "filename": row[1], "content": row[2] or b"",
+        "rows_count": row[3], "added_at": row[4], "emailed_at": row[5],
+    }
+
+
+def delete_car_goods_file(car_id):
+    """Удаляет файл товара у авто."""
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute("DELETE FROM car_goods_files WHERE car_id = ?", (car_id,))
+    conn.commit()
+    conn.close()
+
+
+def get_goods_files_summary():
+    """Сводка по файлам товара без содержимого:
+    DataFrame [car_id, filename, rows_count, added_at, emailed_at]."""
+    conn = sqlite3.connect(DB_NAME)
+    df = pd.read_sql_query(
+        "SELECT car_id, filename, rows_count, added_at, emailed_at "
+        "FROM car_goods_files ORDER BY car_id", conn)
+    conn.close()
+    return df
+
+
+def mark_car_goods_emailed(car_id):
+    """Ставит отметку «файл отправлен по e-mail» (дата/время)."""
+    conn = sqlite3.connect(DB_NAME)
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE car_goods_files SET emailed_at = ? WHERE car_id = ?",
+        (datetime.datetime.now().strftime('%d.%m.%Y %H:%M'), car_id))
+    conn.commit()
+    conn.close()
 
 
 # ========== ЗАДЕРЖКА ПОСТАВКИ ==========

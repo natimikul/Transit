@@ -4,7 +4,22 @@ import sys
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from database import get_active_cars, get_car_invoice_doc_numbers, is_car_delayed
+from database import (get_active_cars, get_arrived_cars, get_car_rating_dates,
+                      get_car_invoice_doc_numbers, is_car_delayed)
+
+
+def latest_rating_dates(invoices):
+    """Последняя корректная дата расценки для каждого авто."""
+    dates = {}
+    for _, invoice in invoices.iterrows():
+        try:
+            car_id = int(invoice['auto_id'])
+        except (TypeError, ValueError):
+            continue
+        parsed = pd.to_datetime(invoice['rated_date'], dayfirst=True, errors='coerce')
+        if pd.notna(parsed) and (car_id not in dates or parsed > dates[car_id]):
+            dates[car_id] = parsed
+    return {car_id: value.strftime('%d.%m.%Y') for car_id, value in dates.items()}
 
 
 def show_replenishment_page():
@@ -14,7 +29,6 @@ def show_replenishment_page():
 
     if active_cars.empty:
         st.info("📭 Нет активных авто в пути.")
-        return
 
     search_query = st.text_input("🔍 Поиск авто по номеру документа (ПкЦБ):", "").strip()
 
@@ -86,3 +100,26 @@ def show_replenishment_page():
 
     if search_query and cars_found == 0:
         st.warning(f"Машины с документом '{search_query}' не найдены.")
+
+    st.subheader("✅ Прибывшие авто")
+    arrived_cars = get_arrived_cars()
+    if arrived_cars.empty:
+        st.info("📭 Прибывших авто нет.")
+        return
+
+    rating_dates = latest_rating_dates(get_car_rating_dates())
+    for _, car in arrived_cars.iterrows():
+        car_id = int(car['id'])
+        docs = [doc.strip() for doc in str(car.get('doc_number') or '').split('\n')
+                if doc.strip()]
+        arrival = str(car.get('fact_arrival_date') or '').strip() or '—'
+        country = str(car.get('country') or '').strip() or '—'
+        rating = rating_dates.get(car_id, '—')
+        header = (f"🚛 Авто #{car_id} | Прибытие: {arrival} | "
+                  f"Расценка: {rating} | Страна отправления: {country} | "
+                  f"Документы: {len(docs)}")
+        with st.expander(header, expanded=False):
+            if docs:
+                st.code('\n'.join(docs), language='')
+            else:
+                st.caption('Номера документов не указаны.')

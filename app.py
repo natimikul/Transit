@@ -48,6 +48,8 @@ from database import (
     get_arrived_cars, sync_db_to_github, check_github_token,
     get_email_recipients, remember_email_recipients,
     get_car_extra_items, save_car_extra_items,
+    save_car_goods_file, get_car_goods_file, delete_car_goods_file,
+    get_goods_files_summary, mark_car_goods_emailed,
     sync_all_car_delays, set_car_delay_status, is_car_delayed,
     get_archive_candidates, archive_old_invoices, restore_from_archive,
     delete_archive_rows, get_archive_invoices, get_archive_stats,
@@ -344,11 +346,11 @@ export default function (component) {
 )
 
 
-def _auto_download_xlsx(_data, _name):
+def _auto_download_xlsx(_data, _name, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"):
     import urllib.parse
     _CAR_DL_COMPONENT(data={
         "b64": base64.b64encode(_data).decode(),
-        "mime": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "mime": mime,
         "name": _name,
     })
 
@@ -378,27 +380,177 @@ def _export_admin_table_xlsx(edited_df, group_name, key_prefix):
     )
 
 
+# ========== ФАЙЛ «ТОВАР ПРИБЫЛ НА СКЛАД АЛМАТЫ» ==========
+
+def goods_mime_for(filename):
+    """MIME-тип XLS-файла по расширению (.xls или .xlsx)."""
+    return ("application/vnd.ms-excel"
+            if str(filename or "").lower().endswith(".xls")
+            else "application/vnd.openxmlformats-officedocument."
+                 "spreadsheetml.sheet")
+
+
+def read_goods_xls_rows(content, filename):
+    """Считает позиции товара в XLS «Товар прибыл на склад Алматы».
+
+    Возвращает число непустых строк первого листа (0, если не прочиталось).
+    """
+    try:
+        engine = "xlrd" if str(filename or "").lower().endswith(".xls") \
+            else "openpyxl"
+        df = pd.read_excel(BytesIO(content or b""), engine=engine)
+        return int(df.dropna(how="all").shape[0])
+    except Exception:
+        return 0
+
+
+def build_goods_email_body(car_id, arrival_date, rows_count):
+    """Текст письма с файлом «Товар прибыл на склад Алматы»."""
+    return (f"Добрый день!\n\n"
+            f"Авто #{car_id} прибыл на склад Алматы ({arrival_date}).\n"
+            f"Во вложении — «Товар прибыл на склад Алматы» "
+            f"({rows_count} позиций).\n")
+
+
+def send_goods_arrival_email(car_id, arrival_date, goods, notify_emails=None):
+    """Отправляет файл «Товар прибыл на склад Алматы» при прибытии авто.
+
+    Получатели — st.secrets['email']['notify_emails'] или аргумент
+    notify_emails (адреса через запятую). При успехе ставит отметку
+    emailed_at у файла. Возвращает True/False.
+    """
+    try:
+        sender_email = st.secrets["email"]["sender_email"]
+        sender_password = st.secrets["email"]["sender_password"]
+    except (KeyError, FileNotFoundError):
+        st.error("❌ Не настроены параметры почты в st.secrets (раздел [email]).")
+        return False
+    if not notify_emails:
+        try:
+            notify_emails = st.secrets["email"]["notify_emails"]
+        except (KeyError, FileNotFoundError):
+            st.error("❌ Не задан список адресов (st.secrets['email']['notify_emails']).")
+            return False
+    recipients = _split_emails(notify_emails)
+    if not recipients:
+        st.error("❌ Пустой список адресов для письма о товаре.")
+        return False
+
+    filename = str((goods or {}).get("filename") or
+                   f"Товар_прибыл_авто_{car_id}.xlsx")
+    content = (goods or {}).get("content") or b""
+    rows_count = int((goods or {}).get("rows_count") or 0)
+
+    msg = MIMEMultipart()
+    msg['From'] = sender_email
+    msg['To'] = ", ".join(recipients)
+    msg['Subject'] = (f"Транзит — товар прибыл на склад Алматы — "
+                      f"авто #{car_id} ({arrival_date})")
+    msg.attach(MIMEText(build_goods_email_body(car_id, arrival_date, rows_count),
+                        'plain', 'utf-8'))
+    _attach_files(msg, [{"name": filename, "data": content,
+                         "mime": goods_mime_for(filename)}])
+
+    try:
+        server = smtplib.SMTP_SSL("smtp.gmail.com", 465)
+        server.login(sender_email, sender_password)
+        server.sendmail(sender_email, recipients, msg.as_string())
+        try:
+            server.quit()
+        except Exception:
+            pass
+    except Exception as e:
+        st.error(f"Не удалось отправить письмо с файлом товара. Ошибка: {e}")
+        return False
+
+    try:
+        mark_car_goods_emailed(car_id)
+    except Exception:
+        pass
+    return True
+
+
+def _parse_dmY_date(value):
+    """Дата из строки «ДД.ММ.ГГГГ» / «ДД.ММ.ГГ» / ISO. None, если не дата."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    for fmt in ('%d.%m.%Y', '%d.%m.%y', '%Y-%m-%d'):
+        try:
+            return datetime.datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def split_arrived_by_freshness(cars_df, days=14, today=None):
+    """Делит прибывшие авто на «свежие» и архив (старше days дней).
+
+    Дата прибытия — fact_arrival_date. Авто без даты считается архивным.
+    Возвращает (fresh_df, old_df) — с теми же колонками, что cars_df.
+    """
+    today = today or datetime.date.today()
+    src = cars_df if cars_df is not None else pd.DataFrame()
+    fresh_rows, old_rows = [], []
+    for _, c in src.iterrows():
+        d = _parse_dmY_date(c.get("fact_arrival_date"))
+        if d is None or (today - d).days > days:
+            old_rows.append(c)
+        else:
+            fresh_rows.append(c)
+    empty = src.iloc[0:0]
+    fresh_df = pd.DataFrame(fresh_rows) if fresh_rows else empty
+    old_df = pd.DataFrame(old_rows) if old_rows else empty
+    return fresh_df, old_df
+
+
+def build_corner_car_rows(cars_df, goods_counts):
+    """Строки мини-таблицы «Авто в пути» и список задержанных авто.
+
+    goods_counts — {car_id: количество позиций товара} из файлов
+    «Товар прибыл на склад Алматы»; без файла в колонке «📦 Товары» — «—».
+    Возвращает (rows, delayed_ids).
+    """
+    rows, delayed = [], []
+    for _, r in (cars_df if cars_df is not None else pd.DataFrame()).iterrows():
+        repl = " 📦" if int(r.get("is_replenishment", 0) or 0) else ""
+        if is_car_delayed(r):
+            delayed.append(int(r["id"]))
+        try:
+            cid = int(r["id"])
+        except (TypeError, ValueError):
+            cid = None
+        goods = goods_counts.get(cid) if cid is not None else None
+        rows.append({
+            "Авто": f"#{int(r['id'])}{repl}",
+            "🌐": str(r.get("country", "") or "") or "—",
+            "📍": str(r.get("location", "") or "") or "—",
+            "📅": str(r.get("estimated_arrival", "") or "") or "—",
+            "📦 Товары": goods if goods is not None else "—",
+        })
+    return rows, delayed
+
+
 with col_cars:
     st.markdown("#### 🚛 Авто в пути")
     _cars_df = get_active_cars()
     if _cars_df.empty:
         st.caption("📭 Нет активных авто.")
     else:
-        _car_rows = []
-        _delayed_cars = []
-        for _i, _r in _cars_df.iterrows():
-            _docs = [d for d in str(_r.get("doc_number", "")).split("\n") if d.strip()]
-            _repl = " 📦" if int(_r.get("is_replenishment", 0) or 0) else ""
-            _delayed = is_car_delayed(_r)
-            if _delayed:
-                _delayed_cars.append(int(_r["id"]))
-            _car_rows.append({
-                "Авто": f"#{int(_r['id'])}{_repl}",
-                "🌐": str(_r.get("country", "") or "") or "—",
-                "📍": str(_r.get("location", "") or "") or "—",
-                "📅": str(_r.get("estimated_arrival", "") or "") or "—",
-                "📄 Доки": len(_docs),
-            })
+        # Кол-во позиций товара по файлам «Товар прибыл на склад Алматы»
+        _goods_counts = {}
+        try:
+            _goods_summ = get_goods_files_summary()
+            if not _goods_summ.empty:
+                _goods_counts = {
+                    int(_r["car_id"]): int(_r["rows_count"] or 0)
+                    for _, _r in _goods_summ.iterrows()
+                }
+        except Exception:
+            _goods_counts = {}
+        _car_rows, _delayed_cars = build_corner_car_rows(_cars_df, _goods_counts)
         _car_disp = pd.DataFrame(_car_rows)
         # Версия ключа: после скачивания меняется — галочка сбрасывается
         _cars_key = f"cars_corner_df_{st.session_state.get('_cars_df_v', 0)}"
@@ -406,44 +558,54 @@ with col_cars:
             _car_disp, hide_index=True, use_container_width=True,
             on_select="rerun", selection_mode="single-row", key=_cars_key,
             column_config={
-                "Авто": st.column_config.TextColumn(width="small", help="Отметьте строку галочкой — скачается Excel со всеми счетами и ПкЦБ. 📦 = пополнение склада (ПкЦБ без счетов)"),
+                "Авто": st.column_config.TextColumn(width="small", help="Отметьте строку галочкой — скачается файл «Товар прибыл на склад Алматы» (если загружен) или Excel со всеми счетами и ПкЦБ. 📦 = пополнение склада (ПкЦБ без счетов)"),
                 "🌐": st.column_config.TextColumn(width="small", help="Страна"),
                 "📍": st.column_config.TextColumn(width="small", help="Текущая локация"),
                 "📅": st.column_config.TextColumn(width="small", help="Плановая дата прибытия в Алматы"),
-                "📄 Доки": st.column_config.NumberColumn(width="small", help="Кол-во документов ПкЦБ (полный список и все счета — в скачиваемом Excel)"),
+                "📦 Товары": st.column_config.TextColumn(width="small", help="Позиций товара в файле «Товар прибыл на склад Алматы» («—» = файл не загружен). Скачивание — галочкой строки"),
             }
         )
         if _delayed_cars:
             st.warning("⚠️ Задержка поставки: " + ", ".join(
                 f"Авто #{cid}" for cid in _delayed_cars))
 
-        # Нажатие по авто внутри таблицы (галочка строки) = скачивание XLS
-        st.caption("☑ Нажмите галочку у авто — скачается Excel с документами:")
+        # Нажатие по авто внутри таблицы (галочка строки) = скачивание XLS:
+        # файла «Товар прибыл на склад Алматы», если он загружен,
+        # иначе — Excel с документами авто
+        st.caption("☑ Нажмите галочку у авто — скачается «Товар прибыл на склад Алматы» "
+                   "(если загружен) или Excel с документами:")
         if _car_event.selection.rows:
             try:
                 _sel_row = int(_car_event.selection.rows[0])
                 _r = _cars_df.iloc[_sel_row]
                 _cid = int(_r["id"])
-                _dl_data = _car_docs_xlsx(_r, _cid)
-                _dl_name = f"Авто_{_cid}_документы_{datetime.date.today()}.xlsx"
-                st.session_state["_cars_dl"] = {"data": _dl_data, "name": _dl_name}
+                _goods_file = get_car_goods_file(_cid)
+                if _goods_file is not None:
+                    _dl_data = _goods_file["content"] or b""
+                    _dl_name = _goods_file["filename"] or f"Товар_прибыл_авто_{_cid}.xlsx"
+                    _dl_mime = goods_mime_for(_dl_name)
+                else:
+                    _dl_data = _car_docs_xlsx(_r, _cid)
+                    _dl_name = f"Авто_{_cid}_документы_{datetime.date.today()}.xlsx"
+                    _dl_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                st.session_state["_cars_dl"] = {"data": _dl_data, "name": _dl_name, "mime": _dl_mime}
                 # Мгновенное скачивание через компонент. БЕЗ st.rerun() здесь:
                 # мгновенный перегон уничтожал компонент до запуска скачивания
                 # в браузере — файл не скачивался.
-                _auto_download_xlsx(_dl_data, _dl_name)
+                _auto_download_xlsx(_dl_data, _dl_name, mime=_dl_mime)
                 # Сброс галочки: новый ключ таблицы применится на следующем прогоне
                 st.session_state["_cars_df_v"] = st.session_state.get("_cars_df_v", 0) + 1
             except Exception as _e:
-                st.error(f"Не удалось подготовить Excel: {_e}")
+                st.error(f"Не удалось подготовить файл: {_e}")
 
         # Резервная кнопка скачивания: остается видимой, пока файл не скачан
         _dl_pending = st.session_state.get("_cars_dl")
         if _dl_pending:
             if st.download_button(
-                f"⬇️ Скачать Excel {_dl_pending['name']}",
+                f"⬇️ Скачать {_dl_pending['name']}",
                 data=_dl_pending["data"],
                 file_name=_dl_pending["name"],
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                mime=_dl_pending.get("mime") or "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 key=f"car_dl_btn_{st.session_state.get('_cars_df_v', 0)}",
             ):
                 st.session_state.pop("_cars_dl", None)
@@ -1132,7 +1294,7 @@ with c5_arr:
         st.session_state.active_report_mode = "Прибытие"
         st.rerun()
 with c6_auto:
-    if st.button("🚀 Авто в пути"):
+    if st.button("🚀 Авто"):
         st.session_state.active_report_mode = "Авто в пути"
         st.rerun()
 with c7_alm:
@@ -2211,6 +2373,11 @@ if current_mode == "Админ-панель" and is_admin:
         st.markdown("### 🚛 Авто в пути (вкладка «Пополн»)")
         st.caption("Создайте авто, дополните данные, отметьте прибытие — счета автоматически перейдут в «Прибыл на склад Алматы».")
 
+        # Итог отметки прибытия: сообщение живёт через rerun
+        _arrive_msg = st.session_state.pop("_arrive_msg", None)
+        if _arrive_msg:
+            st.success(_arrive_msg)
+
         # Создание нового авто
         with st.expander("➕ Добавить авто", expanded=False):
             col_a1, col_a2, col_a3 = st.columns(3)
@@ -2412,6 +2579,54 @@ if current_mode == "Админ-панель" and is_admin:
 
                     st.markdown("---")
 
+                    # ---- Файл «Товар прибыл на склад Алматы» ----
+                    st.markdown("**📊 Товар прибыл на склад Алматы (XLS):**")
+                    st.caption("Файл отправится на e-mail при отметке прибытия и будет доступен "
+                               "для скачивания в мини-таблице «Авто в пути» и на странице «Прибытие».")
+
+                    _goods = get_car_goods_file(car_id)
+                    if _goods is not None:
+                        _g_kb = len(_goods["content"]) / 1024
+                        _g_state = (f", отправлен {_goods['emailed_at']}"
+                                    if _goods["emailed_at"] else ", ещё не отправлялся")
+                        st.caption(f"📎 {_goods['filename']} — {_goods['rows_count']} поз., "
+                                   f"{_g_kb:.0f} КБ (загружен {_goods['added_at']}){_g_state}")
+                        _gc1, _gc2 = st.columns(2)
+                        with _gc1:
+                            st.download_button(
+                                "⬇️ Скачать файл",
+                                data=_goods["content"],
+                                file_name=_goods["filename"] or f"Товар_прибыл_авто_{car_id}.xlsx",
+                                mime=goods_mime_for(_goods["filename"]),
+                                key=f"goods_dl_{car_id}",
+                            )
+                        with _gc2:
+                            if st.button("🗑️ Удалить файл", key=f"goods_del_{car_id}"):
+                                delete_car_goods_file(car_id)
+                                st.success(f"Файл товара авто #{car_id} удалён.")
+                                sync_db_to_github()
+                                st.rerun()
+                    else:
+                        st.caption("📭 Файл товара не загружен.")
+
+                    _goods_up = st.file_uploader(
+                        "Загрузить/заменить XLS «Товар прибыл на склад Алматы»",
+                        type=["xlsx", "xls"],
+                        key=f"goods_up_{car_id}",
+                    )
+                    if _goods_up is not None:
+                        _g_rows = read_goods_xls_rows(_goods_up.getvalue(), _goods_up.name)
+                        if st.button(f"💾 Прикрепить файл ({_g_rows} поз.)",
+                                     key=f"goods_save_{car_id}", type="primary"):
+                            save_car_goods_file(car_id, _goods_up.name,
+                                                _goods_up.getvalue(), _g_rows)
+                            st.success(f"✅ Файл «{_goods_up.name}» прикреплён к авто #{car_id} "
+                                       f"({_g_rows} позиций).")
+                            sync_db_to_github()
+                            st.rerun()
+
+                    st.markdown("---")
+
                     # ---- Отметка прибытия ----
                     st.markdown("**✅ Отметка прибытия:**")
                     col_arr1, col_arr2, col_arr3 = st.columns([2, 1, 1])
@@ -2419,9 +2634,21 @@ if current_mode == "Админ-панель" and is_admin:
                         fact_arr = st.date_input(f"Фактическая дата прибытия авто #{car_id}", key=f"fact_arr_{car_id}")
                     with col_arr2:
                         if st.button("✅ Отметить прибытие", key=f"btn_arrive_{car_id}", type="primary"):
-                            affected = mark_car_arrived(car_id, fact_arr.strftime('%d.%m.%Y'))
-                            st.success(f"✅ Авто #{car_id} прибыло на склад Алматы ({fact_arr.strftime('%d.%m.%Y')}). "
-                                        f"Перенесено счетов в «Прибыл на склад Алматы»: {affected}.")
+                            _arr_date = fact_arr.strftime('%d.%m.%Y')
+                            affected = mark_car_arrived(car_id, _arr_date)
+                            _msg = (f"✅ Авто #{car_id} прибыло на склад Алматы ({_arr_date}). "
+                                    f"Перенесено счетов в «Прибыл на склад Алматы»: {affected}.")
+                            # Файл «Товар прибыл на склад Алматы» → письмо,
+                            # затем авто с файлом доступно на странице «Прибытие»
+                            _arr_goods = get_car_goods_file(car_id)
+                            if _arr_goods is not None:
+                                if send_goods_arrival_email(car_id, _arr_date, _arr_goods):
+                                    _msg += (f" 📧 Файл «{_arr_goods['filename']}» "
+                                             "отправлен на e-mail.")
+                                else:
+                                    _msg += (" ⚠️ Письмо с файлом товара не отправлено — "
+                                             "файл можно скачать на странице «Прибытие».")
+                            st.session_state["_arrive_msg"] = _msg
                             sync_db_to_github()
                             st.rerun()
                     with col_arr3:
@@ -3458,6 +3685,81 @@ elif current_mode == "Отгружено":
     st.session_state.report_name = "Отгружено"
 
 elif current_mode == "Прибытие":
+    # ---- Прибывшие авто: ПкЦБ, поиск, выгрузка файла товара ----
+    st.subheader("🚛 Прибывшие авто и их ПкЦБ")
+    st.caption("Показаны авто, прибывшие за последние 14 дней; старше — в архиве ниже. "
+               "Поиск — по ПкЦБ или номеру авто. ⬇️ — файл «Товар прибыл на склад Алматы».")
+
+    def _sort_arrived_desc(df_block):
+        """Новые прибытия сверху (по fact_arrival_date)."""
+        if df_block is None or df_block.empty:
+            return df_block
+        _d = df_block.copy()
+        _d["_sort_d"] = _d["fact_arrival_date"].map(_parse_dmY_date)
+        _d = _d.sort_values("_sort_d", ascending=False, na_position="last")
+        return _d.drop(columns=["_sort_d"])
+
+    def _arrived_search_filter(df_block, query):
+        """Поиск по ПкЦБ (doc_number) или номеру авто."""
+        if df_block is None or df_block.empty or not query.strip():
+            return df_block
+        _q = query.strip().lower()
+        return df_block[df_block.apply(
+            lambda _c: (_q in str(_c.get("doc_number", "") or "").lower()
+                        or _q in str(int(_c["id"]))), axis=1)]
+
+    def _render_arrived_car(_c, _key_prefix="arr"):
+        """Карточка прибывшего авто: ПкЦБ + выгрузка файла товара."""
+        _acid = int(_c["id"])
+        _adocs = [d.strip() for d in str(_c.get("doc_number", "") or "").split("\n") if d.strip()]
+        _agoods = get_car_goods_file(_acid)
+        _atag = f" | 📊 Товары: {_agoods['rows_count']} поз." if _agoods else ""
+        _ahead = f"🚛 Авто #{_acid} | Прибыл: {_c.get('fact_arrival_date', '-')}{_atag}"
+        with st.expander(_ahead):
+            if _adocs:
+                st.caption(f"📋 ПкЦБ ({len(_adocs)}):")
+                st.code("\n".join(_adocs), language="")
+            else:
+                st.caption("📄 ПкЦБ: нет данных")
+            if _agoods is not None:
+                st.download_button(
+                    "⬇️ Скачать «Товар прибыл на склад Алматы»",
+                    data=_agoods["content"],
+                    file_name=_agoods["filename"] or f"Товар_прибыл_авто_{_acid}.xlsx",
+                    mime=goods_mime_for(_agoods["filename"]),
+                    key=f"{_key_prefix}_goods_dl_{_acid}",
+                )
+            else:
+                st.caption("📊 Файл «Товар прибыл на склад Алматы» не загружен.")
+
+    _arrived_cars = get_arrived_cars()
+    if _arrived_cars.empty:
+        st.info("📭 Прибывших авто нет.")
+    else:
+        _arr_search = st.text_input("🔍 Поиск по ПкЦБ или № авто:", key="arrived_pkcb_search")
+        _arr_fresh, _arr_old = split_arrived_by_freshness(_arrived_cars, days=14)
+
+        _arr_show = _arrived_search_filter(_sort_arrived_desc(_arr_fresh), _arr_search)
+        if not _arr_show.empty:
+            for _, _ac in _arr_show.iterrows():
+                _render_arrived_car(_ac, "arr_fresh")
+        elif _arr_search.strip():
+            st.caption("Ничего не найдено за последние 14 дней.")
+        else:
+            st.caption("📭 За последние 14 дней прибывших авто нет.")
+
+        if not _arr_old.empty:
+            with st.expander(f"🗄️ Архив прибывших авто (старше 14 дней) — {len(_arr_old)} шт.",
+                             expanded=False):
+                _arr_old_show = _arrived_search_filter(_sort_arrived_desc(_arr_old), _arr_search)
+                if _arr_old_show.empty:
+                    st.caption("В архиве ничего не найдено.")
+                else:
+                    for _, _ac in _arr_old_show.iterrows():
+                        _render_arrived_car(_ac, "arr_old")
+
+    st.write("---")
+
     st.session_state.current_report = build_report(
         cols_all, status_list=["Прибыл на склад Алматы", "Готов к отгрузке клиенту"],
         invoice_text=invoice_input, client_text=client_input,
