@@ -2,6 +2,7 @@ import streamlit as st
 import pandas as pd
 import sys
 import os
+import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from database import (get_active_cars, get_arrived_cars, get_car_rating_dates,
@@ -20,6 +21,43 @@ def latest_rating_dates(invoices):
         if pd.notna(parsed) and (car_id not in dates or parsed > dates[car_id]):
             dates[car_id] = parsed
     return {car_id: value.strftime('%d.%m.%Y') for car_id, value in dates.items()}
+
+
+def split_arrived_cars(cars, today=None, days=56):
+    """Разделяет и сортирует авто по фактической дате прибытия."""
+    today = today or datetime.date.today()
+    sorted_cars = cars.copy()
+    def parse_date(value):
+        for fmt in ('%d.%m.%Y', '%d.%m.%y', '%Y-%m-%d'):
+            try:
+                return datetime.datetime.strptime(str(value).strip(), fmt).date()
+            except ValueError:
+                pass
+        return None
+
+    sorted_cars['_arrival_date'] = sorted_cars['fact_arrival_date'].map(parse_date)
+    sorted_cars = sorted_cars.sort_values('_arrival_date', ascending=False, na_position='last', kind='stable')
+    cutoff = today - datetime.timedelta(days=days)
+    recent = sorted_cars['_arrival_date'].map(lambda date: date is not None and date >= cutoff)
+    return (sorted_cars.loc[recent].drop(columns='_arrival_date'),
+            sorted_cars.loc[~recent].drop(columns='_arrival_date'))
+
+
+def render_arrived_car(car, rating_dates):
+    car_id = int(car['id'])
+    docs = [doc.strip() for doc in str(car.get('doc_number') or '').split('\n')
+            if doc.strip()]
+    arrival = str(car.get('fact_arrival_date') or '').strip() or '—'
+    country = str(car.get('country') or '').strip() or '—'
+    rating = rating_dates.get(car_id, '—')
+    header = (f"🚛 Авто #{car_id} | Прибытие: {arrival} | "
+              f"Расценка: {rating} | Страна отправления: {country} | "
+              f"Документы: {len(docs)}")
+    with st.expander(header, expanded=False):
+        if docs:
+            st.code('\n'.join(docs), language='')
+        else:
+            st.caption('Номера документов не указаны.')
 
 
 def show_replenishment_page():
@@ -108,18 +146,14 @@ def show_replenishment_page():
         return
 
     rating_dates = latest_rating_dates(get_car_rating_dates())
-    for _, car in arrived_cars.iterrows():
-        car_id = int(car['id'])
-        docs = [doc.strip() for doc in str(car.get('doc_number') or '').split('\n')
-                if doc.strip()]
-        arrival = str(car.get('fact_arrival_date') or '').strip() or '—'
-        country = str(car.get('country') or '').strip() or '—'
-        rating = rating_dates.get(car_id, '—')
-        header = (f"🚛 Авто #{car_id} | Прибытие: {arrival} | "
-                  f"Расценка: {rating} | Страна отправления: {country} | "
-                  f"Документы: {len(docs)}")
-        with st.expander(header, expanded=False):
-            if docs:
-                st.code('\n'.join(docs), language='')
-            else:
-                st.caption('Номера документов не указаны.')
+    recent_cars, archived_cars = split_arrived_cars(arrived_cars)
+    st.caption('Авто за последние 8 недель; более ранние и без даты — в архиве.')
+    if recent_cars.empty:
+        st.caption('За последние 8 недель прибывших авто нет.')
+    for _, car in recent_cars.iterrows():
+        render_arrived_car(car, rating_dates)
+
+    if not archived_cars.empty:
+        with st.expander(f'🗄️ Архив прибывших авто — {len(archived_cars)} шт.', expanded=False):
+            for _, car in archived_cars.iterrows():
+                render_arrived_car(car, rating_dates)
